@@ -341,6 +341,14 @@ export async function refreshSenderGroups(sessionName: string) {
   if (rows.length) {
     const { error } = await supabase.from("grupos").upsert(rows, { onConflict: "account_id,group_jid" });
     if (error) throw new Error(`Falha ao salvar os grupos: ${error.message}`);
+    // Vincula ao número: o Piloto e as campanhas listam os grupos por whatsapp_sender_grupos.
+    // Sem isto, "Atualizar grupos" sem número escolhido (/api/whatsapp/groups/refresh e
+    // refresh-all) gravava o grupo na conta mas ele nunca aparecia no Piloto.
+    const linked = await supabase.from("whatsapp_sender_grupos").upsert(
+      rows.map((row) => ({ whatsapp_sender_id: managed.id, account_id: managed.accountId, group_jid: row.group_jid, updated_at: new Date().toISOString() })),
+      { onConflict: "whatsapp_sender_id,group_jid" }
+    );
+    if (linked.error) throw new Error(`Falha ao vincular os grupos ao número: ${linked.error.message}`);
   }
   return rows;
 }
