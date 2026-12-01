@@ -38,6 +38,12 @@ const effectiveLeaseTtlSeconds = Math.max(env.SESSION_LEASE_TTL_SECONDS, 120);
 // ficar "conectado" sem receber nada (socket surdo). Visto em 29/09 na conta
 // Rosikelly: o Piloto parou quando o grupo fonte passou a depender só dele.
 const lastGroupMessageAt = new Map<string, number>();
+// Grupos já vinculados a cada número (whatsapp_sender_grupos). Mensagem de um grupo fora
+// desta lista = grupo novo: dispara a atualização completa de grupos daquele número.
+const linkedGroupsBySession = new Map<string, Set<string>>();
+const autoGroupRefreshAt = new Map<string, number>();
+const AUTO_GROUP_REFRESH_MIN_MS = 10 * 60_000;
+let autoGroupRefreshChain: Promise<unknown> = Promise.resolve();
 const sessionStartedAt = new Map<string, number>();
 const lastDeafRestartAt = new Map<string, number>();
 // Último momento em que QUALQUER número viu mensagem em cada grupo: separa
@@ -100,6 +106,7 @@ async function startSenderNow(sender: { id: string; session_name: string; label:
           from_me_count: groupMessages.filter((message) => Boolean(message?.key?.fromMe)).length
         });
       }
+      if (groupMessages.length) void linkNewGroupsSeen(sender.id, sender.session_name, groupMessages.map((message) => String(message.key.remoteJid))).catch((error) => console.warn({ event: "groups.auto_link_failed", component: "runtime", session_name: sender.session_name, error: error instanceof Error ? error.message : String(error) }));
       if (upsertType === "notify") await monitorOfferMessages(supabase, { id: sender.id, accountId: sender.account_id }, messages);
     },
     async (update, sock) => scheduleParticipantEventSync(sender.id, update, sock),
@@ -331,6 +338,28 @@ export function getSenderRuntimeStats() {
   };
 }
 
+async function linkNewGroupsSeen(senderId: string, sessionName: string, groupJids: string[]) {
+  let linked = linkedGroupsBySession.get(sessionName);
+  if (!linked) {
+    const { data, error } = await supabase.from("whatsapp_sender_grupos").select("group_jid").eq("whatsapp_sender_id", senderId).limit(5000);
+    if (error) throw new Error(error.message);
+    linked = new Set((data || []).map((row: any) => String(row.group_jid)));
+    linkedGroupsBySession.set(sessionName, linked);
+  }
+  const unknown = Array.from(new Set(groupJids)).filter((jid) => !linked!.has(jid));
+  if (!unknown.length) return;
+  const last = autoGroupRefreshAt.get(sessionName) || 0;
+  if (Date.now() - last < AUTO_GROUP_REFRESH_MIN_MS) return;
+  autoGroupRefreshAt.set(sessionName, Date.now());
+  // Um número por vez: na subida, todos os números recebem mensagens ao mesmo tempo.
+  const run = autoGroupRefreshChain.then(async () => {
+    const rows = await refreshSenderGroups(sessionName);
+    console.info({ event: "groups.auto_linked", component: "runtime", session_name: sessionName, trigger_groups: unknown.slice(0, 5), groups_total: rows.length });
+  });
+  autoGroupRefreshChain = run.catch(() => undefined);
+  await run;
+}
+
 export async function refreshSenderGroups(sessionName: string) {
   const sock = getSenderSock(sessionName);
   if (!sock) throw new Error("Número de disparo desconectado.");
@@ -349,6 +378,9 @@ export async function refreshSenderGroups(sessionName: string) {
       { onConflict: "whatsapp_sender_id,group_jid" }
     );
     if (linked.error) throw new Error(`Falha ao vincular os grupos ao número: ${linked.error.message}`);
+    const known = linkedGroupsBySession.get(sessionName) || new Set<string>();
+    for (const row of rows) known.add(String(row.group_jid));
+    linkedGroupsBySession.set(sessionName, known);
   }
   return rows;
 }
