@@ -1,4 +1,6 @@
 import { supabase } from "../supabase.js";
+import { waitForSessionReady } from "../utils/session-ready.js";
+import { formatPairingCode, pairingPhoneDigits } from "../utils/pairing-code.js";
 import { createWhatsAppSession, type WhatsAppSession } from "../whatsapp/session.js";
 import { discoverGroupByInvite, discoverParticipatingGroups, groupToStoredRow } from "../groups/discovery.js";
 import { regenerateGroupInviteLinks, syncGroupMetadata, updateGroupProfiles, type GroupProfileUpdate } from "../groups/sync.js";
@@ -36,6 +38,12 @@ const effectiveLeaseTtlSeconds = Math.max(env.SESSION_LEASE_TTL_SECONDS, 120);
 // ficar "conectado" sem receber nada (socket surdo). Visto em 29/09 na conta
 // Rosikelly: o Piloto parou quando o grupo fonte passou a depender só dele.
 const lastGroupMessageAt = new Map<string, number>();
+// Grupos já vinculados a cada número (whatsapp_sender_grupos). Mensagem de um grupo fora
+// desta lista = grupo novo: dispara a atualização completa de grupos daquele número.
+const linkedGroupsBySession = new Map<string, Set<string>>();
+const autoGroupRefreshAt = new Map<string, number>();
+const AUTO_GROUP_REFRESH_MIN_MS = 10 * 60_000;
+let autoGroupRefreshChain: Promise<unknown> = Promise.resolve();
 const sessionStartedAt = new Map<string, number>();
 const lastDeafRestartAt = new Map<string, number>();
 // Último momento em que QUALQUER número viu mensagem em cada grupo: separa
@@ -98,6 +106,7 @@ async function startSenderNow(sender: { id: string; session_name: string; label:
           from_me_count: groupMessages.filter((message) => Boolean(message?.key?.fromMe)).length
         });
       }
+      if (groupMessages.length) void linkNewGroupsSeen(sender.id, sender.session_name, groupMessages.map((message) => String(message.key.remoteJid))).catch((error) => console.warn({ event: "groups.auto_link_failed", component: "runtime", session_name: sender.session_name, error: error instanceof Error ? error.message : String(error) }));
       if (upsertType === "notify") await monitorOfferMessages(supabase, { id: sender.id, accountId: sender.account_id }, messages);
     },
     async (update, sock) => scheduleParticipantEventSync(sender.id, update, sock),
@@ -261,6 +270,24 @@ export async function restartSenderSessionByName(sessionName: string, reason = "
   return startSender(sender, lease.lease_version);
 }
 
+/**
+ * Conectar digitando um código no celular, sem escanear o QR (quem só tem o celular não consegue ler
+ * o QR da própria tela). Usa a mesma sessão que gera o QR: só pede o código quando ela está esperando leitura.
+ */
+export async function requestSenderPairingCode(sessionName: string, phone: string) {
+  const digits = pairingPhoneDigits(phone);
+  if (!digits) throw new Error("Informe o número com DDD (ex.: 11 99999-8888).");
+  await startSenderSessionByName(sessionName);
+  const ready = await waitForSessionReady(() => getSenderStatus(sessionName));
+  if (ready.status === "connected") return { status: "connected" as const, code: "" };
+  const managed = senders.get(sessionName);
+  if (!managed || managed.session.getStatus() !== "waiting_qr" || !managed.session.sock?.requestPairingCode) {
+    throw new Error(ready.error || "O número ainda está iniciando. Tente de novo em alguns segundos.");
+  }
+  const code = await managed.session.sock.requestPairingCode(digits);
+  return { status: "waiting_code" as const, code: formatPairingCode(code) };
+}
+
 export async function disconnectSenderSession(sessionName: string) {
   const managed = senders.get(sessionName);
   if (!managed) return;
@@ -311,6 +338,28 @@ export function getSenderRuntimeStats() {
   };
 }
 
+async function linkNewGroupsSeen(senderId: string, sessionName: string, groupJids: string[]) {
+  let linked = linkedGroupsBySession.get(sessionName);
+  if (!linked) {
+    const { data, error } = await supabase.from("whatsapp_sender_grupos").select("group_jid").eq("whatsapp_sender_id", senderId).limit(5000);
+    if (error) throw new Error(error.message);
+    linked = new Set((data || []).map((row: any) => String(row.group_jid)));
+    linkedGroupsBySession.set(sessionName, linked);
+  }
+  const unknown = Array.from(new Set(groupJids)).filter((jid) => !linked!.has(jid));
+  if (!unknown.length) return;
+  const last = autoGroupRefreshAt.get(sessionName) || 0;
+  if (Date.now() - last < AUTO_GROUP_REFRESH_MIN_MS) return;
+  autoGroupRefreshAt.set(sessionName, Date.now());
+  // Um número por vez: na subida, todos os números recebem mensagens ao mesmo tempo.
+  const run = autoGroupRefreshChain.then(async () => {
+    const rows = await refreshSenderGroups(sessionName);
+    console.info({ event: "groups.auto_linked", component: "runtime", session_name: sessionName, trigger_groups: unknown.slice(0, 5), groups_total: rows.length });
+  });
+  autoGroupRefreshChain = run.catch(() => undefined);
+  await run;
+}
+
 export async function refreshSenderGroups(sessionName: string) {
   const sock = getSenderSock(sessionName);
   if (!sock) throw new Error("Número de disparo desconectado.");
@@ -321,6 +370,17 @@ export async function refreshSenderGroups(sessionName: string) {
   if (rows.length) {
     const { error } = await supabase.from("grupos").upsert(rows, { onConflict: "account_id,group_jid" });
     if (error) throw new Error(`Falha ao salvar os grupos: ${error.message}`);
+    // Vincula ao número: o Piloto e as campanhas listam os grupos por whatsapp_sender_grupos.
+    // Sem isto, "Atualizar grupos" sem número escolhido (/api/whatsapp/groups/refresh e
+    // refresh-all) gravava o grupo na conta mas ele nunca aparecia no Piloto.
+    const linked = await supabase.from("whatsapp_sender_grupos").upsert(
+      rows.map((row) => ({ whatsapp_sender_id: managed.id, account_id: managed.accountId, group_jid: row.group_jid, updated_at: new Date().toISOString() })),
+      { onConflict: "whatsapp_sender_id,group_jid" }
+    );
+    if (linked.error) throw new Error(`Falha ao vincular os grupos ao número: ${linked.error.message}`);
+    const known = linkedGroupsBySession.get(sessionName) || new Set<string>();
+    for (const row of rows) known.add(String(row.group_jid));
+    linkedGroupsBySession.set(sessionName, known);
   }
   return rows;
 }
