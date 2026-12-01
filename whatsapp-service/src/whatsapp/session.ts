@@ -161,6 +161,9 @@ export async function createWhatsAppSession(sessionId: string, onMessages: Messa
         auth: auth.state,
         printQRInTerminal: false,
         logger: pino({ level: "silent" }),
+        // Sem presença "online": com true o WhatsApp trata o Disparei como aparelho ativo
+        // e o celular do aluno para de receber notificações enquanto o número está logado.
+        markOnlineOnConnect: false,
         // Baileys não cria preview no cliente: ele precisa montar os metadados
         // antes do envio. Com isso, links de ofertas recebem thumbnail em alta
         // qualidade quando a URL disponibiliza Open Graph acessível.
