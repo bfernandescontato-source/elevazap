@@ -1,4 +1,6 @@
 import express from "express";
+import { supabase } from "../supabase.js";
+import { dbResult } from "../utils/db.js";
 import { execFile } from "child_process";
 import type { GlobalSendQueue } from "../queue/queue.js";
 import {
@@ -45,12 +47,25 @@ export function createHttpServer(
   readiness: ServiceReadiness
 ) {
   const app = express();
+  let lastDatabaseError: string | null = null;
   app.use(express.json());
   app.use(requireInternalKey);
 
   // Existing routes
   app.get("/health", (_req, res) => res.json({ ok: true, process: "alive" }));
-  app.get("/ready", (_req, res) => {
+  app.get("/ready", async (_req, res) => {
+    if (readiness.queue) {
+      try {
+        await dbResult("readiness.database", supabase.from("queue_control").select("key").limit(1));
+        readiness.supabase = true;
+        if (readiness.lastError === lastDatabaseError) readiness.lastError = null;
+        lastDatabaseError = null;
+      } catch (error) {
+        readiness.supabase = false;
+        lastDatabaseError = error instanceof Error ? error.message : "Banco indisponível.";
+        readiness.lastError = lastDatabaseError;
+      }
+    }
     const senders = getSenderRuntimeStats();
     const ready = readiness.supabase && readiness.queue;
     res.status(ready ? 200 : 503).json({

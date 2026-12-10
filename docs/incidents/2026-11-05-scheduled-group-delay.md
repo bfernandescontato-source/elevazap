@@ -23,3 +23,8 @@ Horários abaixo em America/Sao_Paulo. Investigação somente de leitura; nenhum
 Testes de regressão cobrem 10 mil consultas concorrentes, tipos distintos, ordem leitura/gravação/leitura, falha do banco, isolamento de sockets, expiração/invalidação, preparação sem transmissão, prazo total e fechamento do socket em envio travado. Build do serviço e suíte completa executados antes da publicação.
 
 A precisão observada do agendador neste incidente foi inferior a um segundo; isso não equivale a garantia de recebimento simultâneo em 25 grupos. A entrega final depende do WhatsApp, da rede e das conexões dos destinatários. Não se deve prometer garantia absoluta de recebimento no mesmo segundo.
+
+
+Publicação: commits `50c9b86` e `e669c6a`, na ramificação de produção `codex/fix-campaign-sync-sender`. Build aprovado e 214 testes do serviço aprovados. A verificação global de arquitetura aponta seis limites de tamanho preexistentes em arquivos web, sem alterações neste reparo.
+
+Verificação de produção: Coolify concluiu a publicação final `e669c6a` às 12:37:32 de 05/11/2026. O serviço respondeu pronto, fila ativa e SUPORTE 02 conectada. Envios automáticos já existentes voltaram a concluir, com logs separando preparação e transmissão. Não foi realizado novo disparo nos 25 grupos FaceClub para comprovar entrega simultânea; o teste de carga foi executado com banco simulado.

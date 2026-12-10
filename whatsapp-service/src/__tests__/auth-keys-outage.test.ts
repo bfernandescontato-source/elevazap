@@ -146,10 +146,9 @@ describe("leitura de chaves com o banco instável (HTTP real, sem rede externa)"
     await expect(keys.get("pre-key", ["1", "2"])).rejects.toMatchObject({ code: "AUTH_KEYS_UNAVAILABLE" });
   });
 
-  it("chave malformada sozinha continua tratada como ausente (comportamento anterior)", async () => {
-    const { session, keys, outages } = await authFor("so-malformada");
+  it("chave malformada sozinha não vira chave ausente: só este número entra em recuperação (decisão de 20/11)", async () => {
+    const { session, keys } = await authFor("so-malformada");
     fake().script(session, "400");
-    await expect(keys.get("pre-key", ["1"])).resolves.toEqual({});
-    expect(outages).toHaveLength(0);
+    await expect(keys.get("pre-key", ["1"])).rejects.toMatchObject({ code: "AUTH_KEYS_UNAVAILABLE", recoveryRequested: true });
   });
 });

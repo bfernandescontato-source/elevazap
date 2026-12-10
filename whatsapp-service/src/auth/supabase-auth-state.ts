@@ -196,12 +196,8 @@ export async function useSupabaseAuthState(sessionName = "default", requestedAcc
                 }
                 // Only a malformed stored key is equivalent to a missing key.
                 // Infrastructure errors must propagate or Signal advances with bad state.
-                if (isBadRequest) {
-                  console.warn({ event: "auth.keys.get.malformed_key_skipped", sessionName, type, keys: batch.length, reason: msg });
-                  return;
-                }
-                // Erro não temporário (ex.: permissão): sem repetir, mas o número entra em
-                // recuperação em vez de a rejeição derrubar o processo com todos os números.
+                // Chave malformada não vira "chave ausente" (decisão de 20/11); qualquer
+                // erro não temporário põe só este número em recuperação, sem derrubar o processo.
                 throw openKeyOutage(attempt, error);
               }
             }
@@ -246,20 +242,14 @@ export async function useSupabaseAuthState(sessionName = "default", requestedAcc
         }), sessionName),
         clear: async () => withAuthOperationLock(lockKey, async () => {
           if (!accountId) throw new Error("Conta da sessão WhatsApp não identificada.");
-          await dbResult(
-            `auth.keys.clear:${sessionName}`,
-            supabase.from("whatsapp_auth_keys").delete().eq("session_name", sessionName).eq("account_id", accountId)
-          );
+          await clearAuthKeys(sessionName, accountId);
         })
       }))
     },
     saveCreds,
     clearAuth: async () => {
       await withAuthOperationLock(lockKey, async () => {
-        await dbResult(
-          `auth.keys.clear:${sessionName}`,
-          supabase.from("whatsapp_auth_keys").delete().eq("session_name", sessionName).eq("account_id", accountId)
-        );
+        await clearAuthKeys(sessionName, accountId);
         await dbResult(
           `auth.creds.clear:${sessionName}`,
           supabase.from("whatsapp_auth_creds").delete().eq("session_name", sessionName).eq("account_id", accountId)
@@ -269,4 +259,22 @@ export async function useSupabaseAuthState(sessionName = "default", requestedAcc
     },
     waitForIdle: async () => { await (authOperationTails.get(lockKey) || Promise.resolve()).catch(() => undefined); }
   };
+}
+
+// Apaga as chaves em lotes de 300: um delete único de milhares de linhas estourava o
+// tempo do Supabase e deixava o número sem conseguir reconectar.
+async function clearAuthKeys(sessionName: string, accountId: string | undefined) {
+  while (true) {
+    const rows = await dbResult<Array<{ key_id: string }>>(
+      `auth.keys.clear.select:${sessionName}`,
+      supabase.from("whatsapp_auth_keys").select("key_id").eq("session_name", sessionName).eq("account_id", accountId).limit(300)
+    );
+    const ids = [...new Set((rows || []).map((row) => row.key_id))];
+    if (!ids.length) return;
+    const deleted = await dbResult<Array<{ key_id: string }>>(
+      `auth.keys.clear:${sessionName}`,
+      supabase.from("whatsapp_auth_keys").delete().eq("session_name", sessionName).eq("account_id", accountId).in("key_id", ids).select("key_id")
+    );
+    if (!deleted?.length) throw new Error(`auth.keys.clear:${sessionName}: nenhuma chave removida`);
+  }
 }

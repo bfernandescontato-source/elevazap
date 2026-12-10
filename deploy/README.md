@@ -38,3 +38,13 @@ variáveis já estiverem definidas no ambiente, ele não pergunta.
 O resultado deve ser `Todos os segredos descriptografam` (exit 0). O fingerprint
 impresso no topo identifica a chave sem revelá-la e deve ser igual no Railway,
 na Vercel e na VPS. Qualquer `FALHOU` significa chave errada: não faça a virada.
+Para habilitar “Criar mensagem com IA” no Catálogo, adicione estas variáveis
+somente ao serviço `disparei-web` no Coolify e faça um novo deploy:
+
+- `OPENAI_API_KEY`: chave de API da OpenAI com acesso ao modelo escolhido.
+- `OPENAI_MODEL`: `gpt-5.6-luna` (ou outro modelo de texto disponível para a
+  chave). Se omitida, a aplicação usa `gpt-5.6-luna`.
+
+Antes da virada de DNS, valide no domínio de teste: login, Supabase, webhook
+de homologação, upload, conexão WhatsApp, processamento de fila e os três
+agendadores atualmente executados pela Vercel.

@@ -67,8 +67,9 @@ describe("prazo do envio", () => {
     const work = sendWithDeadline(sock, 1000, () => waiting, controller.signal);
     controller.abort();
     expect(sock.end).toHaveBeenCalledTimes(1);
+    // O abort rejeita na hora, sem esperar o send() do socket já encerrado.
+    await expect(work).rejects.toBeDefined();
     complete();
-    await work;
   });
   it("mantém a conexão quando a operação é concluída", async () => {
     const sock = socket();

@@ -1,11 +1,16 @@
 import { supabaseAdmin } from "@/lib/supabase";
 import type { AffiliateOffer, CatalogListing, CatalogPage } from "../types";
 import type { DailyOffer } from "../daily-import-schema";
+import { keywordOrFilter } from "./catalog-filters";
 
 type StoreProvider = "AMAZON" | "MAGALU";
 
-/** Guarda as ofertas do dia coletadas pela extensão. Marca como fora de catálogo
- *  o que não apareceu nesta coleta (para não acumular oferta velha). */
+/** Oferta de Amazon/Magalu que nenhuma coleta viu nesse tempo sai do catálogo. */
+export const STORE_OFFER_TTL_HOURS = 24;
+
+/** Guarda as ofertas do dia coletadas pela extensão. As coletas de várias contas
+ *  se somam; só sai do catálogo o que ninguém viu nas últimas 24 h (antes, a
+ *  última coleta apagava tudo o que não trouxe). */
 export async function importStoreOffers(provider: StoreProvider, offers: DailyOffer[]) {
   const db = supabaseAdmin();
   const now = new Date().toISOString();
@@ -22,8 +27,9 @@ export async function importStoreOffers(provider: StoreProvider, offers: DailyOf
   }));
   const { error } = await db.from("catalog_store_offers").upsert(rows, { onConflict: "provider,external_item_id" });
   if (error) throw error;
-  // Oferta do dia é efêmera: o que não veio nesta coleta sai do catálogo.
-  await db.from("catalog_store_offers").update({ active: false }).eq("provider", provider).lt("last_seen_at", now);
+  // Oferta do dia é efêmera: o que ninguém viu nas últimas 24 h sai do catálogo.
+  const expiresBefore = new Date(Date.parse(now) - STORE_OFFER_TTL_HOURS * 3_600_000).toISOString();
+  await db.from("catalog_store_offers").update({ active: false }).eq("provider", provider).eq("active", true).lt("last_seen_at", expiresBefore);
   return { received: offers.length, stored: rows.length };
 }
 
@@ -38,11 +44,14 @@ function toOffer(row: any): AffiliateOffer {
   };
 }
 
-export async function getStoredStoreCatalog(provider: StoreProvider, input: { keyword?: string; categoryId?: string; listing: CatalogListing; page: number; limit: number }): Promise<CatalogPage & { categories: import("../types").CatalogCategory[] }> {
+export async function getStoredStoreCatalog(provider: StoreProvider, input: { keyword?: string; categoryId?: string; categoryIn?: string[]; listing: CatalogListing; page: number; limit: number }): Promise<CatalogPage & { categories: import("../types").CatalogCategory[] }> {
   const db = supabaseAdmin();
   let query = db.from("catalog_store_offers").select("*", { count: "exact" }).eq("provider", provider).eq("active", true);
-  if (input.keyword) query = query.ilike("name", `%${input.keyword.replace(/[%_,]/g, "")}%`);
+  // A busca acha o texto no nome ou na categoria (ex.: "Beleza").
+  const keywordFilter = keywordOrFilter(input.keyword, "name");
+  if (keywordFilter) query = query.or(keywordFilter);
   if (input.categoryId) query = query.eq("category", input.categoryId);
+  if (input.categoryIn) query = query.in("category", input.categoryIn);
   // Esconde cards genéricos de banner (ex.: "Mega Oferta Prime" da Amazon), que não são produtos.
   query = query.not("name", "ilike", "%Mega Oferta%").not("name", "ilike", "%Oferta do Dia%");
   const order = input.listing === "sold" ? "sales" : input.listing === "commission" ? "commission_value" : "last_seen_at";

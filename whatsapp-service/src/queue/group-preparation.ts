@@ -40,10 +40,28 @@ export const groupPreparation = new GroupPreparation();
 // No message is relayed by preparation. Sending is a separate operation. Once relay times out, close that exact socket so its old
 // promises cannot transmit later through an apparently free queue slot.
 export async function sendWithDeadline<T>(sock: { end: (error: Error) => void }, timeoutMs: number, send: () => Promise<T>, signal?: AbortSignal) {
-  signal?.throwIfAborted();
-  const abort = () => sock.end(new Error("Envio excedeu o prazo; conexão encerrada para impedir envio tardio."));
-  signal?.addEventListener("abort", abort, { once: true });
+  return guardedSendWithDeadline(sock, timeoutMs, send, signal);
+}
+
+// O abort também rejeita a corrida: o envio não fica pendurado esperando o send() de um socket já encerrado.
+async function guardedSendWithDeadline<T>(sock: { end: (error: Error) => void }, timeoutMs: number, send: () => Promise<T>, signal: AbortSignal = new AbortController().signal) {
+  signal.throwIfAborted();
+  let ended = false;
+  const close = () => {
+    if (ended) return;
+    ended = true;
+    try {
+      sock.end(new Error("Prazo de envio excedido."));
+    } catch { }
+  };
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => { close(); reject(signal.reason); };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
   try {
-    return await withTimeout("whatsapp.sendMessage", timeoutMs, send, abort);
-  } finally { signal?.removeEventListener("abort", abort); }
+    const result = await withTimeout("whatsapp.sendMessage", timeoutMs, () => Promise.race([send(), aborted]), close);
+    signal.throwIfAborted();
+    return result;
+  } finally { signal.removeEventListener("abort", onAbort!); }
 }

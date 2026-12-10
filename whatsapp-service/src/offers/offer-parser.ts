@@ -4,7 +4,7 @@ import { getAffiliateProviderName } from "./affiliate-provider-router.js";
 
 const URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
 function trimUrl(value: string) {
-  return value.replace(/[),.!?;:]+$/g, "");
+  return value.replace(/[),.!?;:*_~]+$/g, "");
 }
 
 export function isShopeeUrl(value: string) {

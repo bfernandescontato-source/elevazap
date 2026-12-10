@@ -1,0 +1,624 @@
+diff --git a/docs/incidents/2026-11-05-scheduled-group-delay.md b/docs/incidents/2026-11-05-scheduled-group-delay.md
+new file mode 100644
+index 0000000..ea290df
+--- /dev/null
++++ b/docs/incidents/2026-11-05-scheduled-group-delay.md
+@@ -0,0 +1,25 @@
++# Atraso do disparo FACECLUB de 05/11/2026
++
++Horários abaixo em America/Sao_Paulo. Investigação somente de leitura; nenhuma mensagem de teste foi enviada aos grupos, e os 25 itens incertos não foram reenviados.
++
++## Evidências
++
++- Lote `48acd0ba-924c-4358-a643-d77484494fa0`, marcado para 12h, reivindicado às 12:00:00.515 e primeiro item iniciado às 12:00:00.763. O início do agendador não atrasou minutos.
++- Todos os 25 itens excederam os 30 s da operação `whatsapp.sendMessage`, ficando incertos. Última tentativa iniciou às 12:06:55.854.
++- Texto sem link ou mídia; marcar todos habilitado. O primeiro grupo tinha 691 participantes e 1.061 dispositivos. Uma consulta posterior de metadados levou 298 ms. Não há evidência de queda de conexão como gatilho.
++- Logs de `edge_logs` do Supabase, filtrados pelo nome da sessão, mostram centenas de leituras de `whatsapp_auth_keys` por minuto entre 12:00 e 12:22. Quase todas retornavam lista vazia, com média de 90–100 ms por requisição. A persistência de 10.019 sessões ocorreu em torno de 12:23.
++- `parseAndInjectE2ESessions` do Baileys inicializa sessões frias em grupos de 100 operações concorrentes; libsignal consulta individualmente cada sessão. O armazenamento local serializava cada leitura com `withAuthOperationLock`. O cache do Baileys só guarda valores presentes. Resultado: milhares de buscas vazias serializadas, em vez de buscas agrupadas.
++- `withTimeout` usa Promise.race. O prazo rejeitava a espera, mas não cancelava `sendMessage`; operações antigas continuavam, causando entregas tardias e discrepância com o painel.
++
++## Correção
++
++- Coalescer leituras simultâneas por tipo, antes do bloqueio ordenado. Preservar barreiras de gravação/limpeza, erros e isolamento por sessão. Buscar até 100 chaves por requisição.
++- Preparar metadados, dispositivos e sessões dos grupos nos dois minutos anteriores ao agendamento, sem enviar mensagens. Persistir a preparação em transação de chaves. Usar o mesmo cache no Baileys e invalidar quando houver alteração de grupo/participantes ou socket.
++- Abortar antes de enviar se a preparação ultrapassar o prazo total. Se o prazo acabar durante o envio, encerrar apenas o socket responsável, impedindo transmissões novas por promessas antigas. Resultados já transmitidos continuam incertos e não são reenviados automaticamente.
++- Registrar separadamente tempo de preparação, atraso desde o agendamento e duração do envio.
++
++## Validação e limites
++
++Testes de regressão cobrem 10 mil consultas concorrentes, tipos distintos, ordem leitura/gravação/leitura, falha do banco, isolamento de sockets, expiração/invalidação, preparação sem transmissão, prazo total e fechamento do socket em envio travado. Build do serviço e suíte completa executados antes da publicação.
++
++A precisão observada do agendador neste incidente foi inferior a um segundo; isso não equivale a garantia de recebimento simultâneo em 25 grupos. A entrega final depende do WhatsApp, da rede e das conexões dos destinatários. Não se deve prometer garantia absoluta de recebimento no mesmo segundo.
+diff --git a/whatsapp-service/src/__tests__/batched-key-store.test.ts b/whatsapp-service/src/__tests__/batched-key-store.test.ts
+new file mode 100644
+index 0000000..6a23916
+--- /dev/null
++++ b/whatsapp-service/src/__tests__/batched-key-store.test.ts
+@@ -0,0 +1,44 @@
++import { describe, expect, it, vi } from "vitest";
++import { batchKeyStore } from "../auth/batched-key-store.js";
++
++describe("leituras frias de chaves Signal", () => {
++  it("transforma 10 mil leituras concorrentes ausentes em uma leitura agrupada", async () => {
++    const get = vi.fn(async (_type: string, _ids: string[]) => ({}));
++    const store = batchKeyStore({ get, set: async () => {} });
++    const results = await Promise.all(Array.from({ length: 10_000 }, (_, i) => store.get("session", [`${i}.0`])));
++    expect(get).toHaveBeenCalledTimes(1);
++    expect(get.mock.calls[0]).toEqual(["session", Array.from({ length: 10_000 }, (_, i) => `${i}.0`)]);
++    expect(results.every((result) => Object.keys(result).length === 0)).toBe(true);
++  });
++  it("não mistura tipos e entrega somente as chaves solicitadas", async () => {
++    const get = vi.fn(async (_type: string, ids: string[]) => Object.fromEntries(ids.map(id => [id, id])));
++    const store = batchKeyStore({ get, set: async () => {} });
++    expect(await Promise.all([store.get("session", ["a"]), store.get("session", ["b", "a"]), store.get("pre-key", ["a"])]))
++      .toEqual([{ a: "a" }, { a: "a", b: "b" }, { a: "a" }]);
++    expect(get).toHaveBeenCalledTimes(2);
++  });
++  it("preserva a ordem leitura/gravação/leitura sem cachear ausência após uma gravação", async () => {
++    const calls: string[] = [];
++    let tail = Promise.resolve();
++    const serial = <T>(op: () => T) => { const result = tail.then(op); tail = result.then(() => {}); return result; };
++    const data: Record<string, string> = {};
++    const store = batchKeyStore({
++      get: (_type, ids) => serial(() => { calls.push("read"); return Object.fromEntries(ids.filter(id => id in data).map(id => [id, data[id]])); }),
++      set: (rows) => serial(() => { calls.push("write"); Object.assign(data, rows); })
++    });
++    const before = store.get("session", ["a"]);
++    const write = store.set({ a: "new" });
++    const after = store.get("session", ["a"]);
++    expect(await before).toEqual({});
++    await write;
++    expect(await after).toEqual({ a: "new" });
++    expect(calls).toEqual(["read", "write", "read"]);
++  });
++  it("propaga falhas do banco para todos os leitores e permite recuperação", async () => {
++    const get = vi.fn(async (_type: string, _ids: string[]) => ({})).mockRejectedValueOnce(new Error("database unavailable"));
++    const store = batchKeyStore({ get, set: async () => {} });
++    const outcomes = await Promise.allSettled([store.get("session", ["a"]), store.get("session", ["b"])]);
++    expect(outcomes.every(x => x.status === "rejected")).toBe(true);
++    expect(await store.get("session", ["a"])).toEqual({});
++  });
++});
+diff --git a/whatsapp-service/src/__tests__/group-preparation.test.ts b/whatsapp-service/src/__tests__/group-preparation.test.ts
+new file mode 100644
+index 0000000..141402c
+--- /dev/null
++++ b/whatsapp-service/src/__tests__/group-preparation.test.ts
+@@ -0,0 +1,96 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { GroupPreparation, sendWithDeadline } from "../queue/group-preparation.js";
++
++function socket() {
++  return {
++    groupMetadata: vi.fn(async () => ({ participants: [{ id: "100@lid" }, { id: "200@lid" }], addressingMode: "lid" })),
++    getUSyncDevices: vi.fn(async () => [{ user: "100", device: 2 }, { user: "200", device: 0 }]),
++    assertSessions: vi.fn(async () => true),
++    authState: { keys: { get: vi.fn(async () => ({})), transaction: async (work: () => Promise<unknown>) => work() } },
++    sendMessage: vi.fn(),
++    end: vi.fn()
++  };
++}
++afterEach(() => vi.useRealTimers());
++
++describe("preparação de grupos antes do horário", () => {
++  it("prepara dispositivos e chaves sem disparar e compartilha o trabalho concorrente", async () => {
++    const preparation = new GroupPreparation();
++    const sock = socket();
++    const [first, second] = await Promise.all([preparation.prepare(sock, "g@g.us"), preparation.prepare(sock, "g@g.us")]);
++    expect(first).toBe(second);
++    expect(sock.groupMetadata).toHaveBeenCalledTimes(1);
++    expect(sock.assertSessions).toHaveBeenCalledWith(["100:2@lid", "200@lid"], false);
++    expect(sock.sendMessage).not.toHaveBeenCalled();
++    expect(await preparation.cached(sock, "g@g.us")).toBe(first);
++  });
++  it("não compartilha estado entre números ou reconexões", async () => {
++    const preparation = new GroupPreparation();
++    const a = socket(), b = socket();
++    await preparation.prepare(a, "g@g.us");
++    expect(preparation.cached(b, "g@g.us")).toBeUndefined();
++    await preparation.prepare(b, "g@g.us");
++    expect(b.groupMetadata).toHaveBeenCalledTimes(1);
++  });
++  it("atualiza participantes após invalidação e após expiração", async () => {
++    vi.useFakeTimers();
++    const preparation = new GroupPreparation(), sock = socket();
++    await preparation.prepare(sock, "g@g.us");
++    preparation.invalidate(sock, "g@g.us");
++    await preparation.prepare(sock, "g@g.us");
++    await vi.advanceTimersByTimeAsync(90_001);
++    expect(preparation.cached(sock, "g@g.us")).toBeUndefined();
++    await preparation.prepare(sock, "g@g.us");
++    expect(sock.groupMetadata).toHaveBeenCalledTimes(3);
++  });
++  it("permite nova preparação após falha, sem cachear uma promessa rejeitada", async () => {
++    const preparation = new GroupPreparation(), sock = socket();
++    sock.assertSessions.mockRejectedValueOnce(new Error("rede indisponível"));
++    await expect(preparation.prepare(sock, "g@g.us")).rejects.toThrow("rede indisponível");
++    expect(preparation.cached(sock, "g@g.us")).toBeUndefined();
++    await preparation.prepare(sock, "g@g.us");
++    expect(sock.assertSessions).toHaveBeenCalledTimes(2);
++  });
++});
++describe("prazo do envio", () => {
++  it("não inicia um envio se a preparação terminou depois do prazo total", async () => {
++    const sock = socket(), send = vi.fn(async () => "WA-1"), controller = new AbortController();
++    controller.abort();
++    await expect(sendWithDeadline(sock, 1000, send, controller.signal)).rejects.toThrow();
++    expect(send).not.toHaveBeenCalled();
++    expect(sock.end).not.toHaveBeenCalled();
++  });
++  it("fecha a conexão quando o prazo total termina durante um envio", async () => {
++    const sock = socket(), controller = new AbortController();
++    let complete!: () => void;
++    const waiting = new Promise<void>(resolve => { complete = resolve; });
++    const work = sendWithDeadline(sock, 1000, () => waiting, controller.signal);
++    controller.abort();
++    expect(sock.end).toHaveBeenCalledTimes(1);
++    complete();
++    await work;
++  });
++  it("mantém a conexão quando a operação é concluída", async () => {
++    const sock = socket();
++    expect(await sendWithDeadline(sock, 1000, async () => "WA-1")).toBe("WA-1");
++    expect(sock.end).not.toHaveBeenCalled();
++  });
++  it("fecha somente o socket do envio travado e impede transmissão posterior", async () => {
++    vi.useFakeTimers();
++    let closed = false;
++    const relay = vi.fn();
++    const sock = { end: vi.fn(() => { closed = true; }) };
++    const other = socket();
++    let continueSend!: () => void;
++    const waiting = new Promise<void>((resolve) => { continueSend = resolve; });
++    const sending = sendWithDeadline(sock, 30_000, async () => { await waiting; if (!closed) relay(); });
++    const rejected = expect(sending).rejects.toMatchObject({ operation: "whatsapp.sendMessage" });
++    await vi.advanceTimersByTimeAsync(30_000);
++    await rejected;
++    continueSend();
++    await vi.advanceTimersByTimeAsync(1);
++    expect(sock.end).toHaveBeenCalledTimes(1);
++    expect(other.end).not.toHaveBeenCalled();
++    expect(relay).not.toHaveBeenCalled();
++  });
++});
+diff --git a/whatsapp-service/src/__tests__/queue-persist-success.test.ts b/whatsapp-service/src/__tests__/queue-persist-success.test.ts
+index 94337dc..9345720 100644
+--- a/whatsapp-service/src/__tests__/queue-persist-success.test.ts
++++ b/whatsapp-service/src/__tests__/queue-persist-success.test.ts
+@@ -22,7 +22,7 @@ function builder(table: string) {
+       if (!blocked && table === "envios_grupo") Object.assign(db.row, { status: state.values.status ?? db.row.status });
+       return { data: null, error: null };
+     }
+-    return { data: { status: db.row.status, wa_message_id: db.row.wa_message_id }, error: null };
++    return { data: { status: table === "accounts" ? "active" : db.row.status, wa_message_id: db.row.wa_message_id }, error: null };
+   };
+   const chain: any = {
+     update: (values: any) => { state.values = values; return chain; },
+@@ -39,6 +39,7 @@ vi.mock("../supabase.js", () => ({
+   supabase: {
+     rpc: vi.fn(async (name: string) => {
+       db.rpcCalls.push(name);
++      if (name === "mark_whatsapp_job_sending") return { data: { ...job, ...db.row, account_id: "account-1" }, error: null };
+       if (name === "complete_whatsapp_job_sent") {
+         const step = db.completeSteps.shift() ?? "ok";
+         if (step === "timeout") return { data: null, error: { code: "57014", message: "canceling statement due to statement timeout" } };
+@@ -117,3 +118,32 @@ describe("fila: gravação da confirmação de mensagem já aceita", () => {
+     expect(mark.filters).toContain("eq:claim_token=ficha"); // no banco real, a ficha diferente não casa
+   });
+ });
++
++
++describe("fila: conexão encerrada com envios concorrentes", () => {
++  it("não recoloca na fila um envio iniciado cuja conexão foi encerrada", async () => {
++    const q = newQueue();
++    q.cancelIfPilotDisabled = async () => false;
++    q.cancelIfAmazonUnavailable = async () => false;
++    q.syncOfferDelivery = async () => {};
++    q.execute = async (_item: any, row: any) => { row.send_started = true; throw new Error("Connection Closed"); };
++    q.markUncertain = vi.fn(async () => {});
++    q.markFailure = vi.fn(async () => {});
++    await q.process({ kind: "grupo" });
++    expect(q.markFailure).not.toHaveBeenCalled();
++    expect(q.markUncertain).toHaveBeenCalledWith("envios_grupo", expect.anything(), expect.any(String), "SEND_OUTCOME_UNKNOWN");
++  });
++  it("permite retry de falha de preparação antes de iniciar a transmissão", async () => {
++    const q = newQueue();
++    q.cancelIfPilotDisabled = async () => false;
++    q.cancelIfAmazonUnavailable = async () => false;
++    q.syncOfferDelivery = async () => {};
++    q.hasValidLease = async () => true;
++    q.execute = async () => { throw new Error("Falha ao preparar participantes"); };
++    q.markUncertain = vi.fn(async () => {});
++    q.markFailure = vi.fn(async () => {});
++    await q.process({ kind: "grupo" });
++    expect(q.markUncertain).not.toHaveBeenCalled();
++    expect(q.markFailure).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/whatsapp-service/src/auth/batched-key-store.ts b/whatsapp-service/src/auth/batched-key-store.ts
+new file mode 100644
+index 0000000..847f0fc
+--- /dev/null
++++ b/whatsapp-service/src/auth/batched-key-store.ts
+@@ -0,0 +1,42 @@
++type KeyStore = {
++  get: (type: string, ids: string[]) => Promise<Record<string, any>>;
++  set: (data: any) => Promise<void>;
++  clear?: () => Promise<void>;
++};
++type Read = { ids: string[]; resolve: (rows: Record<string, any>) => void; reject: (error: unknown) => void };
++
++/** Coalesce concurrent cold Signal reads before the ordered database lock.
++ * A group can require thousands of new device sessions. Libsignal loads each
++ * separately, including absent sessions which Baileys does not cache. Writing
++ * remains ordered: flush earlier reads before queuing a write or clear barrier.
++ */
++export function batchKeyStore(store: KeyStore): KeyStore {
++  let pending = new Map<string, Read[]>();
++  let scheduled = false;
++  const flush = () => {
++    scheduled = false;
++    const batch = pending;
++    pending = new Map();
++    for (const [type, reads] of batch) {
++      const ids = [...new Set(reads.flatMap((read) => read.ids))];
++      // Calling get synchronously reserves its place in the auth operation lock.
++      void store.get(type, ids).then((rows) => {
++        for (const read of reads) {
++          const result: Record<string, any> = {};
++          for (const id of read.ids) if (Object.hasOwn(rows, id)) result[id] = rows[id];
++          read.resolve(result);
++        }
++      }, (error) => { for (const read of reads) read.reject(error); });
++    }
++  };
++  return {
++    get: (type, ids) => new Promise((resolve, reject) => {
++      const reads = pending.get(type) || [];
++      reads.push({ ids, resolve, reject });
++      pending.set(type, reads);
++      if (!scheduled) { scheduled = true; queueMicrotask(flush); }
++    }),
++    set: (data) => { flush(); return store.set(data); },
++    clear: () => { flush(); return store.clear?.() || Promise.resolve(); }
++  };
++}
+diff --git a/whatsapp-service/src/auth/supabase-auth-state.ts b/whatsapp-service/src/auth/supabase-auth-state.ts
+index cba7082..eca8f28 100644
+--- a/whatsapp-service/src/auth/supabase-auth-state.ts
++++ b/whatsapp-service/src/auth/supabase-auth-state.ts
+@@ -1,3 +1,4 @@
++import { batchKeyStore } from "./batched-key-store.js";
+ import { initAuthCreds, makeCacheableSignalKeyStore, proto, type AuthenticationCreds, type SignalDataSet } from "@whiskeysockets/baileys";
+ import { BufferJSON } from "@whiskeysockets/baileys";
+ import { supabase } from "../supabase.js";
+@@ -119,7 +120,7 @@ export async function useSupabaseAuthState(sessionName = "default", requestedAcc
+   return {
+     state: {
+       creds,
+-      keys: makeCacheableSignalKeyStore({
++      keys: makeCacheableSignalKeyStore(batchKeyStore({
+         get: async (type: string, ids: string[]) => withAuthOperationLock(lockKey, () => measureKeyOperation(sessionName, "signal_read", ids.length, async () => {
+           if (!accountId) throw new Error("Conta da sessão WhatsApp não identificada.");
+           if (!ids.length) return {};
+@@ -161,9 +162,9 @@ export async function useSupabaseAuthState(sessionName = "default", requestedAcc
+             }
+           }
+ 
+-          // Batch to 50 keys per request to keep URLs within server limits
+-          for (let i = 0; i < ids.length; i += 50) {
+-            await fetchBatch(ids.slice(i, i + 50));
++          // Batch to 100 keys per request to keep URLs within server limits
++          for (let i = 0; i < ids.length; i += 100) {
++            await fetchBatch(ids.slice(i, i + 100));
+           }
+           return result;
+         }), sessionName),
+@@ -203,7 +204,7 @@ export async function useSupabaseAuthState(sessionName = "default", requestedAcc
+             supabase.from("whatsapp_auth_keys").delete().eq("session_name", sessionName).eq("account_id", accountId)
+           );
+         })
+-      })
++      }))
+     },
+     saveCreds,
+     clearAuth: async () => {
+diff --git a/whatsapp-service/src/queue/group-preparation.ts b/whatsapp-service/src/queue/group-preparation.ts
+new file mode 100644
+index 0000000..a9dce78
+--- /dev/null
++++ b/whatsapp-service/src/queue/group-preparation.ts
+@@ -0,0 +1,49 @@
++import { jidEncode } from "@whiskeysockets/baileys";
++import { withTimeout } from "../utils/timeout.js";
++
++// Scoped to the socket: never share participants or Signal state across accounts
++// or reconnects. The single-flight guard also avoids duplicate cold preparation.
++export class GroupPreparation {
++  private sockets = new WeakMap<object, Map<string, { expiresAt: number; work: Promise<any> }>>();
++
++  cached(sock: object, jid: string) {
++    const entry = this.sockets.get(sock)?.get(jid);
++    return entry && entry.expiresAt > Date.now() ? entry.work : undefined;
++  }
++
++  invalidate(sock: object, jid: string) { this.sockets.get(sock)?.delete(jid); }
++
++  prepare(sock: any, jid: string): Promise<any> {
++    const cached = this.cached(sock, jid);
++    if (cached) return cached;
++    const entries = this.sockets.get(sock) || new Map();
++    this.sockets.set(sock, entries);
++    for (const [key, entry] of entries) if (entry.expiresAt <= Date.now()) entries.delete(key);
++    const work = (async () => {
++      const metadata = await sock.groupMetadata(jid);
++      const devices = await sock.getUSyncDevices(metadata.participants.map((p: any) => p.id), true, false);
++      // Establish recipient sessions before the deadline, without relaying a message.
++      await sock.authState.keys.transaction(async () => {
++        await sock.assertSessions(devices.map((d: any) => jidEncode(d.user, metadata.addressingMode === "lid" ? "lid" : "s.whatsapp.net", d.device)), false);
++      });
++      await sock.authState.keys.get("sender-key-memory", [jid]);
++      return metadata;
++    })();
++    entries.set(jid, { expiresAt: Date.now() + 90_000, work });
++    void work.catch(() => { if (entries.get(jid)?.work === work) entries.delete(jid); });
++    return work;
++  }
++}
++
++export const groupPreparation = new GroupPreparation();
++
++// No message is relayed by preparation. Sending is a separate operation. Once relay times out, close that exact socket so its old
++// promises cannot transmit later through an apparently free queue slot.
++export async function sendWithDeadline<T>(sock: { end: (error: Error) => void }, timeoutMs: number, send: () => Promise<T>, signal?: AbortSignal) {
++  signal?.throwIfAborted();
++  const abort = () => sock.end(new Error("Envio excedeu o prazo; conexão encerrada para impedir envio tardio."));
++  signal?.addEventListener("abort", abort, { once: true });
++  try {
++    return await withTimeout("whatsapp.sendMessage", timeoutMs, send, abort);
++  } finally { signal?.removeEventListener("abort", abort); }
++}
+diff --git a/whatsapp-service/src/queue/queue.ts b/whatsapp-service/src/queue/queue.ts
+index ade3f33..0c054c3 100644
+--- a/whatsapp-service/src/queue/queue.ts
++++ b/whatsapp-service/src/queue/queue.ts
+@@ -1,3 +1,5 @@
++import { groupPreparation, sendWithDeadline } from "./group-preparation.js";
++import { getOwnedSenderLeases } from "../senders/runtime.js";
+ import { env } from "../env.js";
+ import { supabase } from "../supabase.js";
+ import { downloadMedia, buildBaileysMessage, convertVoiceToOpus, sharedMediaCache } from "../utils/media.js";
+@@ -115,6 +117,9 @@ export class GlobalSendQueue {
+   private running = false;
+   private lastSendAtBySession = new Map<string, number>();
+   private lastStaleCleanupAt = 0;
++  private preflightRunning = false;
++  private preflightTimer?: NodeJS.Timeout;
++  private lastPreflightError: string | null = null;
+   private activeSessions = new Map<string, { count: number; kind: QueueItem["kind"] }>();
+   private reconciliation = new Map<string, QueueReconciliation>();
+   private maintenance = new PilotMaintenanceWorker((name, params) => withTimeout(`queue.${name}`, env.DB_TIMEOUT_MS, supabase.rpc(name, params)) as any, env.INSTANCE_ID);
+@@ -130,6 +135,7 @@ export class GlobalSendQueue {
+ 
+   stats() {
+     return { ...this.metrics.snapshot(this.running, this.buffer, this.reconciliation.size, this.activeCount()), media_cache: sharedMediaCache.snapshot(),
++      preflight: { running: this.preflightRunning, last_error: this.lastPreflightError },
+       confirmation: { ...this.confirmCounters }, pilot_maintenance: this.maintenance.stats() };
+   }
+ 
+@@ -137,12 +143,52 @@ export class GlobalSendQueue {
+     if (this.running) return;
+     this.running = true;
+     this.maintenance.start();
++    this.preflightTimer = setInterval(() => void this.prepareUpcoming(), 5_000);
++    void this.prepareUpcoming();
+     void this.loop();
+   }
+ 
+   stop() {
+     this.running = false;
+     this.maintenance.stop();
++    clearInterval(this.preflightTimer);
++  }
++
++  private async prepareUpcoming() {
++    if (this.preflightRunning || !this.running) return;
++    const owned = getOwnedSenderLeases().filter((lease) => lease.status === "connected");
++    if (!owned.length) return;
++    this.preflightRunning = true;
++    try {
++      const now = Date.now();
++      const rows = await dbResult<any[]>("queue.preflight", supabase.from("envios_grupo")
++        .select("id,account_id,whatsapp_session_id,whatsapp_session_name,whatsapp_sender_id,group_jid,scheduled_at")
++        .eq("status", "pendente")
++        .in("whatsapp_session_id", owned.map((lease) => lease.whatsapp_session_id))
++        .gt("scheduled_at", new Date(now).toISOString())
++        .lte("scheduled_at", new Date(now + 120_000).toISOString())
++        .order("scheduled_at").limit(200));
++      // At most two preparations at once; this runs independently of claiming due jobs.
++      const pending = [...(rows || [])];
++      await Promise.all([0, 1].map(async () => {
++        for (let row = pending.shift(); row && this.running; row = pending.shift()) {
++          if (Date.parse(row.scheduled_at) <= Date.now()) continue;
++          const sock = this.selectSocket(row, true);
++          if (groupPreparation.cached(sock, row.group_jid)) continue;
++          const started = Date.now();
++          try {
++            await withTimeout("queue.preflight.prepare", 60_000, groupPreparation.prepare(sock, row.group_jid));
++            console.info({ event: "queue.preflight_ready", jobId: correlationId(row.id), session_id: row.whatsapp_session_id, duration_ms: Date.now() - started });
++          } catch (error) {
++            this.lastPreflightError = error instanceof Error ? error.message : String(error);
++            console.error({ event: "queue.preflight_failed", jobId: correlationId(row.id), ...errorFields(error) });
++          }
++        }
++      }));
++    } catch (error) {
++      this.lastPreflightError = error instanceof Error ? error.message : String(error);
++      console.error({ event: "queue.preflight_failed", ...errorFields(error) });
++    } finally { this.preflightRunning = false; }
+   }
+ 
+   private async resetStaleItems() {
+@@ -252,15 +298,19 @@ export class GlobalSendQueue {
+       const { data: account } = await supabase.from("accounts").select("status").eq("id", row.account_id).maybeSingle();
+       if (account?.status !== "active") throw new Error("Assinatura inativa; envio bloqueado.");
+       const sendStartedAt = Date.now();
+-      await withTimeout("queue.item", env.QUEUE_PROCESSING_TIMEOUT_MS, this.execute(item, row));
++      await withTimeout("queue.item", env.QUEUE_PROCESSING_TIMEOUT_MS, (signal) => this.execute(item, row, signal));
+       this.metrics.success();
+       observeSend(row, "send_ok", Date.now() - sendStartedAt);
+     } catch (error) {
+-      const potentiallyDelivered = error instanceof OperationTimeoutError &&
+-        ["queue.item", "whatsapp.sendMessage"].includes(error.operation);
++      // Closing one socket also rejects other sends already in flight on it.
++      // Their outcome is unknown too; never put those messages back for retry.
++      const potentiallyDelivered = Boolean(row.send_started);
++      const timedOut = error instanceof OperationTimeoutError;
+       observeSend(row, potentiallyDelivered ? "send_timeout" : "send_fail");
+       if (potentiallyDelivered) {
+-        await this.markUncertain(table, row, "O limite de tempo foi excedido durante o envio. Confirmação manual necessária.", "SEND_TIMEOUT");
++        await this.markUncertain(table, row, timedOut
++          ? "O limite de tempo foi excedido durante o envio. Confirmação manual necessária."
++          : "Falha após iniciar a transmissão. Confirmação manual necessária.", timedOut ? "SEND_TIMEOUT" : "SEND_OUTCOME_UNKNOWN");
+         this.metrics.uncertainResult(error);
+       } else {
+         const leaseValid = await this.hasValidLease(item);
+@@ -330,13 +380,13 @@ export class GlobalSendQueue {
+     return true;
+   }
+ 
+-  private async execute(item: QueueItem, row: any) {
++  private async execute(item: QueueItem, row: any, signal: AbortSignal) {
+     const lastSendAt = this.lastSendAtBySession.get(item.whatsapp_session_id) || 0;
+     const throttleWait = Math.max(0, env.GLOBAL_SEND_THROTTLE_MS - (Date.now() - lastSendAt));
+     if (throttleWait) await queueSleep(throttleWait);
+     if (item.kind === "envio" && row.source !== "massa_manual") await queueSleep(randomDelay(3_000, 8_000));
+-    if (item.kind === "envio") await this.sendWelcome(row);
+-    else await this.sendGroup(row);
++    if (item.kind === "envio") await this.sendWelcome(row, signal);
++    else await this.sendGroup(row, signal);
+     this.lastSendAtBySession.set(item.whatsapp_session_id, Date.now());
+   }
+ 
+@@ -357,14 +407,30 @@ export class GlobalSendQueue {
+     return selected;
+   }
+ 
+-  private async sendWelcome(row: any) {
++  private async authorizeRelay(table: QueueTableName, row: any, signal: AbortSignal) {
++    signal.throwIfAborted();
++    const current = await dbResult<any>("queue.authorize-relay", supabase.from(table)
++      .select("status,claim_token,processing_worker_id,processing_lease_version")
++      .eq("id", row.id).eq("account_id", row.account_id).maybeSingle());
++    signal.throwIfAborted();
++    if (current?.status !== "processando" || current.claim_token !== row.claim_token ||
++        current.processing_worker_id !== env.INSTANCE_ID || current.processing_lease_version !== row.processing_lease_version ||
++        !await this.hasValidLease({ whatsapp_session_id: row.whatsapp_session_id, lease_version: row.processing_lease_version } as QueueItem)) {
++      throw new Error("A autorização do envio expirou durante a preparação; transmissão bloqueada.");
++    }
++    signal.throwIfAborted();
++  }
++
++  private async sendWelcome(row: any, signal: AbortSignal) {
+     const sock = this.selectSocket(row);
+     if (!sock) throw new Error("Nenhum número conectado para disparo 1x1.");
+     const optOuts = await dbResult<any[]>("queue.opt-out", supabase.from("opt_outs").select("id").eq("account_id", row.account_id).or(`telefone.eq.${row.telefone},email.eq.${row.email}`).limit(1));
+     if (optOuts?.length) throw new Error("Contato em opt-out.");
+     const jid = await this.resolveRecipientJid(sock, row);
+     if (!jid) return;
+-    const result = await withTimeout<any>("whatsapp.sendMessage", env.SEND_TIMEOUT_MS, sock.sendMessage(jid, { text: row.mensagem_enviada }));
++    await this.authorizeRelay("envios", row, signal);
++    row.send_started = true;
++    const result: any = await sendWithDeadline(sock, env.SEND_TIMEOUT_MS, () => sock.sendMessage(jid, { text: row.mensagem_enviada }), signal);
+     await this.persistSuccess("envios", row, result?.key?.id || null);
+   }
+ 
+@@ -391,7 +457,7 @@ export class GlobalSendQueue {
+     return null;
+   }
+ 
+-  private async sendGroup(row: any) {
++  private async sendGroup(row: any, signal: AbortSignal) {
+     if (!validateGroupJid(row.group_jid)) throw new Error("JID de grupo inválido.");
+     const sock = this.selectSocket(row, true);
+     let media: Buffer | undefined;
+@@ -405,7 +471,13 @@ export class GlobalSendQueue {
+         media_id: sourceKey, media_size: media.byteLength, destinations_count: row.lote_id ? undefined : 1,
+         ...sharedMediaCache.snapshot() });
+     }
+-    const mentions = row.mention_all ? await this.getGroupMentions(sock, row.group_jid) : [];
++    const preparationStarted = Date.now();
++    const metadata = await withTimeout("groups.prepare", env.QUEUE_PROCESSING_TIMEOUT_MS, groupPreparation.prepare(sock, row.group_jid));
++    signal.throwIfAborted();
++    const ownId = String(sock.user?.id || "").split(":")[0];
++    const mentions = row.mention_all ? metadata.participants.map((p: any) => p.id).filter((jid: string) => jid && !jid.startsWith(`${ownId}@`)) : [];
++    console.info({ event: "queue.prepared", jobId: correlationId(row.id), session_id: row.whatsapp_session_id,
++      schedule_delay_ms: Date.now() - Date.parse(row.scheduled_at), preparation_ms: Date.now() - preparationStarted, participants: metadata.participants.length });
+     const offerPreview = row.tipo === "texto" ? await this.findOfferPreviewContext(row) : null;
+     // Disparos manuais/agendados com link de loja ganham o mesmo card do
+     // Piloto; o texto deles fica como o cliente escreveu.
+@@ -417,11 +489,12 @@ export class GlobalSendQueue {
+     const message: any = buildBaileysMessage(row, media, mentions);
+     if (offerPreview && "text" in message) message.text = normalizeWhatsappOfferText(message.text);
+     if (linkPreview && "text" in message) message.linkPreview = linkPreview;
+-    const result = await withTimeout<any>(
+-      "whatsapp.sendMessage",
+-      env.SEND_TIMEOUT_MS,
+-      sock.sendMessage(row.group_jid, message)
+-    );
++    await this.authorizeRelay("envios_grupo", row, signal);
++    const sendStarted = Date.now();
++    row.send_started = true;
++    const result: any = await sendWithDeadline(sock, env.SEND_TIMEOUT_MS, () => sock.sendMessage(row.group_jid, message), signal);
++    console.info({ event: "queue.relay_complete", jobId: correlationId(row.id), session_id: row.whatsapp_session_id,
++      send_ms: Date.now() - sendStarted, schedule_delay_ms: Date.now() - Date.parse(row.scheduled_at) });
+     if (previewContext) {
+       console.info({
+         event: "offer_media_delivery",
+diff --git a/whatsapp-service/src/whatsapp/session.ts b/whatsapp-service/src/whatsapp/session.ts
+index 5e9b018..f8c5411 100644
+--- a/whatsapp-service/src/whatsapp/session.ts
++++ b/whatsapp-service/src/whatsapp/session.ts
+@@ -1,3 +1,4 @@
++import { groupPreparation } from "../queue/group-preparation.js";
+ import makeWASocket, { DisconnectReason, proto } from "@whiskeysockets/baileys";
+ import { randomUUID } from "crypto";
+ import { pino } from "pino";
+@@ -129,6 +130,7 @@ export async function createWhatsAppSession(sessionId: string, onMessages: Messa
+         auth = await useSupabaseAuthState(sessionId, accountId);
+       }
+       const version = await withTimeout("whatsapp.version", env.WHATSAPP_START_TIMEOUT_MS, getBaileysVersion());
++      let created: any;
+       sock = makeWASocket({
+         version,
+         auth: auth.state,
+@@ -138,6 +140,7 @@ export async function createWhatsAppSession(sessionId: string, onMessages: Messa
+         // antes do envio. Com isso, links de ofertas recebem thumbnail em alta
+         // qualidade quando a URL disponibiliza Open Graph acessível.
+         generateHighQualityLinkPreview: true,
++        cachedGroupMetadata: async (jid) => groupPreparation.cached(created, jid),
+         // Reenvio pedido pelo WhatsApp: só com a mensagem original deste número.
+         // Sem ela, a correção do Baileys (scripts/patch-baileys-retry.mjs) não cria sessão nova.
+         getMessage: async (key: any) => sentMessages.get(key) as any
+@@ -152,7 +155,7 @@ export async function createWhatsAppSession(sessionId: string, onMessages: Messa
+         return sent;
+       };
+       const seq = ++socketSeq;
+-      const created = sock;
++      created = sock;
+       // Falha do Noise fecha só este socket em vez de derrubar o processo.
+       guardNoiseDecrypt(created, (error) => {
+         console.warn({ event: "whatsapp.noise_decrypt_failed", component: "managed-session", session_name: sessionId, session_instance_id: instanceId, socket_seq: seq, message: error.message });
+@@ -209,6 +212,12 @@ export async function createWhatsAppSession(sessionId: string, onMessages: Messa
+         try { sentMessages.remember(messages); } catch { /* a loja de reenvio nunca atrapalha o recebimento */ }
+         try { await onMessages(messages, type); } catch (error) { console.error(`[whatsapp:${sessionId}] message error`, error); }
+       });
++      sock.ev.on("groups.update", (updates: any[]) => {
++        for (const update of updates) if (update.id) groupPreparation.invalidate(created, update.id);
++      });
++      sock.ev.on("group-participants.update", (update: any) => {
++        if (update.id) groupPreparation.invalidate(created, update.id);
++      });
+       if (onGroupParticipants) {
+         sock.ev.on("group-participants.update", async (update: any) => {
+           try { await onGroupParticipants(update, sock); } catch (error) { console.error(`[whatsapp:${sessionId}] group update error`, error); }

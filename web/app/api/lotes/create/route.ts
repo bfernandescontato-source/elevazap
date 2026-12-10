@@ -43,6 +43,7 @@ async function createLoteFallback(sb: any, accountId: string, body: any, groupJi
     whatsapp_sender_id: sender?.id || null,
     whatsapp_session_name: sender?.session_name || null,
     tipo: body.tipo,
+    poll: body.tipo === "enquete" ? body.poll : null,
     texto: body.texto || null,
     legenda: body.legenda || null,
     mention_all: Boolean(body.mention_all),
@@ -51,7 +52,6 @@ async function createLoteFallback(sb: any, accountId: string, body: any, groupJi
     file_name: media.file_name || null,
     mime_type: media.mime_type || null,
     file_size_bytes: media.file_size_bytes || null,
-    priority: "high",
     total: groupJids.length,
     pendentes: groupJids.length,
     scheduled_at: scheduledAt
@@ -67,6 +67,7 @@ async function createLoteFallback(sb: any, accountId: string, body: any, groupJi
     group_jid: groupJid,
     nome_grupo: groupByJid.get(groupJid)?.nome || groupJid,
     tipo: body.tipo,
+    poll: body.tipo === "enquete" ? body.poll : null,
     texto: body.texto || null,
     legenda: body.legenda || null,
     mention_all: Boolean(body.mention_all),
@@ -75,7 +76,6 @@ async function createLoteFallback(sb: any, accountId: string, body: any, groupJi
     file_name: media.file_name || null,
     mime_type: media.mime_type || null,
     file_size_bytes: media.file_size_bytes || null,
-    priority: "high",
     scheduled_at: scheduledAt
   })));
   if (itemsError) {

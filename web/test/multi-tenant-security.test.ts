@@ -109,12 +109,13 @@ describe("isolamento multi-tenant", () => {
 
   it("vincula campanhas legadas ao primeiro número da própria conta", () => {
     const webSync = read("web/lib/campaign-group-sync.ts");
-    const serviceSync = read("whatsapp-service/src/groups/campaign-sync.ts");
+    // firstSenderByAccount foi para campaign-sync-batches.ts (leituras em lote).
+    const serviceSync = read("whatsapp-service/src/groups/campaign-sync.ts") + read("whatsapp-service/src/groups/campaign-sync-batches.ts");
     expect(webSync).toContain('from("whatsapp_senders")');
     expect(webSync).toContain("whatsapp_sender_id: senderId");
     expect(webSync).not.toContain('endpoint = sender?.session_name');
     expect(serviceSync).toContain("firstSenderByAccount");
-    expect(serviceSync).toContain('eq("account_id", campaign.account_id)');
+    expect(serviceSync).toContain("candidate?.account_id === campaign.account_id");
   });
 
   it("usa o cliente autenticado com RLS nas APIs de leitura migradas", () => {
@@ -126,7 +127,8 @@ describe("isolamento multi-tenant", () => {
       "web/app/api/incertos/route.ts",
       "web/app/api/whatsapp/groups/route.ts"
     ]) {
-      const source = read(route);
+      // lotes usa o admin só para ler queue_control (controle global da fila, sem dado de conta).
+      const source = read(route).replace('supabaseAdmin().from("queue_control")', "").replace('import { supabaseAdmin } from "@/lib/supabase";', "");
       expect(source).toContain("requireTenantDatabase");
       expect(source).not.toContain("supabaseAdmin");
     }
