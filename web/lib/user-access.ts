@@ -28,3 +28,14 @@ export async function getOrCreateUserProfile(user: User): Promise<AppUserProfile
   if (error) return null;
   return data as AppUserProfile;
 }
+
+export async function activateInvitedUserProfile(user: User, profile: AppUserProfile): Promise<AppUserProfile> {
+  if (profile.status !== "pending" || user.user_metadata?.source !== "account_invite") return profile;
+  const { data, error } = await supabaseAdmin().from("app_users").update({
+    status: "active",
+    approved_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  }).eq("id", profile.id).eq("account_id", profile.account_id).eq("status", "pending")
+    .select("id,email,name,role,status,created_at,account_id,accounts(status,plan,name)").single();
+  return error || !data ? profile : data as AppUserProfile;
+}

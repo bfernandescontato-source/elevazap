@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createSession } from "@/lib/auth";
 import { supabaseAuth } from "@/lib/supabase-auth";
-import { getOrCreateUserProfile } from "@/lib/user-access";
+import { activateInvitedUserProfile, getOrCreateUserProfile } from "@/lib/user-access";
 
 export async function GET(request: NextRequest) {
   const auth = await supabaseAuth();
@@ -21,16 +21,17 @@ export async function GET(request: NextRequest) {
   }
   if (!user) return NextResponse.redirect(new URL("/login?error=link", request.url));
 
-  const profile = await getOrCreateUserProfile(user);
+  const existingProfile = await getOrCreateUserProfile(user);
+  const profile = existingProfile ? await activateInvitedUserProfile(user, existingProfile) : null;
   if (!profile) return NextResponse.redirect(new URL("/login?error=setup", request.url));
   if (next === "/redefinir-senha") {
-    if (profile.status === "active") await createSession({ userId: profile.id, email: profile.email, name: profile.name, role: profile.role, source: "supabase" });
+    if (profile.status === "active") await createSession({ userId: profile.id, accountId: profile.account_id, accountStatus: "active", email: profile.email, name: profile.name, role: profile.role, source: "supabase" });
     return NextResponse.redirect(new URL(next, request.url));
   }
   if (profile.status !== "active") {
     await auth.auth.signOut();
     return NextResponse.redirect(new URL(`/auth/pending?status=${profile.status}`, request.url));
   }
-  await createSession({ userId: profile.id, email: profile.email, name: profile.name, role: profile.role, source: "supabase" });
+  await createSession({ userId: profile.id, accountId: profile.account_id, accountStatus: "active", email: profile.email, name: profile.name, role: profile.role, source: "supabase" });
   return NextResponse.redirect(new URL(next.startsWith("/") ? next : "/dashboard", request.url));
 }

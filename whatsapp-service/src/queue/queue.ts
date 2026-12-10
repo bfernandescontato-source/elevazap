@@ -9,6 +9,8 @@ import { getSenderSock, getSenderSockById } from "../senders/runtime.js";
 import { compatibleQueueUpdate, type DatabaseCapabilities } from "../database-capabilities.js";
 import { QueueMetrics } from "./metrics.js";
 import { isMissingRpc, queueSleep, randomDelay, retryDelay } from "./policy.js";
+import { queueFailurePolicy } from "./failure-policy.js";
+import { sendWithDeadline } from "./send-with-deadline.js";
 import type { QueueItem, QueueReconciliation, QueueTableName } from "./types.js";
 import { amazonMessageIsSafe } from "./amazon-safety.js";
 import { normalizeWhatsappOfferText } from "../offers/whatsapp-copy.js";
@@ -125,7 +127,7 @@ export class GlobalSendQueue {
     this.lastStaleCleanupAt = Date.now();
     const now = new Date().toISOString();
     for (const table of ["envios", "envios_grupo"] as const) {
-      await supabase.from(table).update(this.updateFields(table, {
+      await dbResult("queue.reset-stale", supabase.from(table).update(this.updateFields(table, {
         status: "pendente",
         claim_token: null,
         processing_deadline_at: null,
@@ -133,7 +135,7 @@ export class GlobalSendQueue {
       }))
         .eq("status", "enfileirado")
         .not("processing_deadline_at", "is", null)
-        .lt("processing_deadline_at", now);
+        .lt("processing_deadline_at", now));
     }
   }
 
@@ -156,9 +158,8 @@ export class GlobalSendQueue {
 
   private async claimBatch(limit: number) {
     if (limit <= 0) return;
-    const { data: control, error: controlError } = await supabase.from("queue_control")
-      .select("dispatch_enabled,queue_reset_at").eq("key", "whatsapp_dispatch").maybeSingle();
-    if (controlError) throw new Error(`queue.control: ${controlError.message}`);
+    const control = await dbResult<{ dispatch_enabled: boolean; queue_reset_at: string | null }>("queue.control", supabase.from("queue_control")
+      .select("dispatch_enabled,queue_reset_at").eq("key", "whatsapp_dispatch").maybeSingle());
     if (!control?.dispatch_enabled) return;
     const rows = await dbResult<any[]>("queue.claim.batch", supabase.rpc("claim_whatsapp_jobs", {
       p_worker_id: env.INSTANCE_ID,
@@ -224,9 +225,9 @@ export class GlobalSendQueue {
     if (table === "envios_grupo") await this.syncOfferDelivery(row.id, "sending");
 
     try {
-      const { data: account } = await supabase.from("accounts").select("status").eq("id", row.account_id).maybeSingle();
+      const account = await dbResult<{ status: string }>("queue.account-status", supabase.from("accounts").select("status").eq("id", row.account_id).maybeSingle());
       if (account?.status !== "active") throw new Error("Assinatura inativa; envio bloqueado.");
-      await withTimeout("queue.item", env.QUEUE_PROCESSING_TIMEOUT_MS, this.execute(item, row));
+      await withTimeout("queue.item", env.QUEUE_PROCESSING_TIMEOUT_MS, signal => this.execute(item, row, signal));
       this.metrics.success();
     } catch (error) {
       const potentiallyDelivered = error instanceof OperationTimeoutError &&
@@ -302,13 +303,14 @@ export class GlobalSendQueue {
     return true;
   }
 
-  private async execute(item: QueueItem, row: any) {
+  private async execute(item: QueueItem, row: any, signal: AbortSignal) {
     const lastSendAt = this.lastSendAtBySession.get(item.whatsapp_session_id) || 0;
     const throttleWait = Math.max(0, env.GLOBAL_SEND_THROTTLE_MS - (Date.now() - lastSendAt));
     if (throttleWait) await queueSleep(throttleWait);
     if (item.kind === "envio" && row.source !== "massa_manual") await queueSleep(randomDelay(3_000, 8_000));
-    if (item.kind === "envio") await this.sendWelcome(row);
-    else await this.sendGroup(row);
+    signal.throwIfAborted();
+    if (item.kind === "envio") await this.sendWelcome(row, signal);
+    else await this.sendGroup(row, signal);
     this.lastSendAtBySession.set(item.whatsapp_session_id, Date.now());
   }
 
@@ -329,14 +331,14 @@ export class GlobalSendQueue {
     return selected;
   }
 
-  private async sendWelcome(row: any) {
+  private async sendWelcome(row: any, signal = new AbortController().signal) {
     const sock = this.selectSocket(row);
     if (!sock) throw new Error("Nenhum número conectado para disparo 1x1.");
     const optOuts = await dbResult<any[]>("queue.opt-out", supabase.from("opt_outs").select("id").eq("account_id", row.account_id).or(`telefone.eq.${row.telefone},email.eq.${row.email}`).limit(1));
     if (optOuts?.length) throw new Error("Contato em opt-out.");
     const jid = await this.resolveRecipientJid(sock, row);
     if (!jid) return;
-    const result = await withTimeout<any>("whatsapp.sendMessage", env.SEND_TIMEOUT_MS, sock.sendMessage(jid, { text: row.mensagem_enviada }));
+    const result = await sendWithDeadline<any>(sock, signal, env.SEND_TIMEOUT_MS, () => sock.sendMessage(jid, { text: row.mensagem_enviada }));
     await this.persistSuccess("envios", row, result?.key?.id || null);
   }
 
@@ -363,14 +365,14 @@ export class GlobalSendQueue {
     return null;
   }
 
-  private async sendGroup(row: any) {
+  private async sendGroup(row: any, signal = new AbortController().signal) {
     if (!validateGroupJid(row.group_jid)) throw new Error("JID de grupo inválido.");
     const sock = this.selectSocket(row, true);
     let media: Buffer | undefined;
     if (row.media_bucket && row.media_path) {
       const sourceKey = `${row.media_bucket}:${row.media_path}`;
       const source = await sharedMediaCache.getOrLoad(sourceKey, () => downloadMedia(row.media_bucket, row.media_path));
-      media = row.tipo === "audio_voz"
+      media = row.tipo === "audio" || row.tipo === "audio_voz"
         ? await sharedMediaCache.getOrLoad(`${sourceKey}:opus`, () => convertVoiceToOpus(source))
         : source;
       console.info({ event: "media_cache_snapshot", component: "queue", lote_id: row.lote_id || null,
@@ -383,11 +385,7 @@ export class GlobalSendQueue {
     const message: any = buildBaileysMessage(row, media, mentions);
     if (offerPreview && "text" in message) message.text = normalizeWhatsappOfferText(message.text);
     if (linkPreview && "text" in message) message.linkPreview = linkPreview;
-    const result = await withTimeout<any>(
-      "whatsapp.sendMessage",
-      env.SEND_TIMEOUT_MS,
-      sock.sendMessage(row.group_jid, message)
-    );
+    const result = await sendWithDeadline<any>(sock, signal, env.SEND_TIMEOUT_MS, () => sock.sendMessage(row.group_jid, message));
     if (offerPreview) {
       console.info({
         event: "offer_media_delivery",
@@ -743,14 +741,15 @@ export class GlobalSendQueue {
   }
 
   private async markFailure(table: QueueTableName, row: any, message: string, code = "SEND_FAILED") {
+    const failure = queueFailurePolicy(message, code);
     const disconnected = /desconectad|Nenhum número conectado|não autenticada/i.test(message);
     const attempts = disconnected ? (row.attempts || 0) : (row.attempts || 0) + 1;
-    const delay = disconnected ? env.RETRY_BASE_DELAY_MS : retryDelay(attempts);
+    const delay = failure.terminal ? null : disconnected ? env.RETRY_BASE_DELAY_MS : retryDelay(attempts);
     await dbResult("queue.mark-failure", supabase.from(table).update(this.updateFields(table, {
       status: delay ? "pendente" : "erro",
       attempts,
       erro: message,
-      last_error_code: code,
+      last_error_code: failure.code,
       claim_token: null,
       processing_deadline_at: null,
       last_attempt_at: new Date().toISOString(),
@@ -758,7 +757,7 @@ export class GlobalSendQueue {
       updated_at: new Date().toISOString()
     })).eq("id", row.id).eq("claim_token", row.claim_token)
       .eq("processing_worker_id", env.INSTANCE_ID).eq("processing_lease_version", row.processing_lease_version));
-    await supabase.rpc("record_whatsapp_session_failure", {
+    if (failure.affectsSession) await supabase.rpc("record_whatsapp_session_failure", {
       p_worker_id: env.INSTANCE_ID,
       p_session_id: row.whatsapp_session_id,
       p_lease_version: row.processing_lease_version,

@@ -82,13 +82,21 @@ async function main() {
       readiness.lastError = error instanceof Error ? error.message : "Falha inicial ao assumir sessões.";
       console.error({ event: "sender.initial_sync_failed", error: readiness.lastError });
     });
+    let senderSupervisorRunning = false;
     setInterval(async () => {
+      if (senderSupervisorRunning) {
+        console.warn({ event: "sender.supervisor_skipped", reason: "previous_cycle_still_running" });
+        return;
+      }
+      senderSupervisorRunning = true;
       try {
         await renewOwnedSenderLeases();
         await syncSenderSessionOwnership();
       } catch (error) {
         readiness.lastError = error instanceof Error ? error.message : "Falha no supervisor de sessões.";
         console.error({ event: "sender.supervisor_failed", error: readiness.lastError });
+      } finally {
+        senderSupervisorRunning = false;
       }
     }, env.SESSION_SUPERVISOR_INTERVAL_MS);
     setTimeout(() => syncAllCampaignGroups().catch((error) => console.error("[groups] initial sync error:", error)), 15_000);

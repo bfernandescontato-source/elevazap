@@ -18,6 +18,7 @@ type SenderSession = {
 export type OwnedSenderLease = { whatsapp_session_id: string; account_id: string; lease_version: number };
 
 const senders = new Map<string, SenderSession>();
+const effectiveLeaseTtlSeconds = Math.max(env.SESSION_LEASE_TTL_SECONDS, 120);
 
 async function persistRuntimeStatus(senderId: string, leaseVersion: number, status: string, error: string | null) {
   const persistedStatus = status === "idle" ? "disconnected" : status;
@@ -71,7 +72,7 @@ export async function syncSenderSessionOwnership() {
   const { data: leases, error } = await supabase.rpc("acquire_whatsapp_session_leases", {
     p_worker_id: env.INSTANCE_ID,
     p_limit: env.MAX_SESSIONS_PER_WORKER,
-    p_ttl_seconds: env.SESSION_LEASE_TTL_SECONDS
+    p_ttl_seconds: effectiveLeaseTtlSeconds
   });
   if (error) throw error;
   const owned = (leases || []) as OwnedSenderLease[];
@@ -89,9 +90,14 @@ export async function syncSenderSessionOwnership() {
   const leaseById = new Map(owned.map((lease) => [lease.whatsapp_session_id, lease]));
   for (const sender of rows || []) {
     const lease = leaseById.get(sender.id);
-    if (lease) await startSender(sender, lease.lease_version).catch((currentError) =>
+    if (!lease) continue;
+    const alreadyStarted = senders.get(sender.session_name)?.leaseVersion === lease.lease_version;
+    await startSender(sender, lease.lease_version).catch((currentError) =>
       console.error(`[sender] boot failed ${sender.session_name}`, currentError)
     );
+    if (!alreadyStarted && env.SESSION_START_STAGGER_MS > 0) {
+      await new Promise((resolve) => setTimeout(resolve, env.SESSION_START_STAGGER_MS));
+    }
   }
   return owned;
 }
@@ -104,18 +110,31 @@ export async function renewOwnedSenderLeases() {
   const { data, error } = await supabase.rpc("renew_whatsapp_session_leases", {
     p_worker_id: env.INSTANCE_ID,
     p_leases: leases,
-    p_ttl_seconds: env.SESSION_LEASE_TTL_SECONDS
+    p_ttl_seconds: effectiveLeaseTtlSeconds
   });
   if (error) throw error;
   const renewed = (data || []) as Array<{ whatsapp_session_id: string; lease_version: number }>;
   const renewedIds = new Set(renewed.map((lease) => lease.whatsapp_session_id));
+  const heartbeatRows: Array<{ whatsapp_session_id: string; lease_version: number; status: string; error: string | null }> = [];
   for (const managed of Array.from(senders.values())) {
     if (!renewedIds.has(managed.id)) {
       await managed.session.stop();
       senders.delete(managed.sessionName);
       continue;
     }
-    await persistRuntimeStatus(managed.id, managed.leaseVersion, managed.session.getStatus(), managed.session.getLastError());
+    heartbeatRows.push({
+      whatsapp_session_id: managed.id,
+      lease_version: managed.leaseVersion,
+      status: managed.session.getStatus(),
+      error: managed.session.getLastError()
+    });
+  }
+  if (heartbeatRows.length) {
+    const { error: heartbeatError } = await supabase.rpc("heartbeat_whatsapp_session_runtime", {
+      p_worker_id: env.INSTANCE_ID,
+      p_sessions: heartbeatRows
+    });
+    if (heartbeatError) throw heartbeatError;
   }
   return renewed;
 }
@@ -136,7 +155,7 @@ export async function startSenderSessionByName(sessionName: string) {
   const { data: leases, error: leaseError } = await supabase.rpc("acquire_whatsapp_session_lease", {
     p_worker_id: env.INSTANCE_ID,
     p_session_id: sender.id,
-    p_ttl_seconds: env.SESSION_LEASE_TTL_SECONDS
+    p_ttl_seconds: effectiveLeaseTtlSeconds
   });
   if (leaseError) throw leaseError;
   const lease = (leases || [])[0] as OwnedSenderLease | undefined;
@@ -157,7 +176,7 @@ export async function restartSenderSessionByName(sessionName: string) {
   const { data: leases, error: leaseError } = await supabase.rpc("acquire_whatsapp_session_lease", {
     p_worker_id: env.INSTANCE_ID,
     p_session_id: sender.id,
-    p_ttl_seconds: env.SESSION_LEASE_TTL_SECONDS
+    p_ttl_seconds: effectiveLeaseTtlSeconds
   });
   if (leaseError) throw leaseError;
   const lease = (leases || [])[0] as OwnedSenderLease | undefined;

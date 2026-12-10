@@ -160,7 +160,8 @@ export async function POST(request: NextRequest) {
         email,
         password: INITIAL_PASSWORD,
         email_confirm: true,
-        user_metadata: { name, source: "hubla", account_id: account.id }
+        user_metadata: { name, source: "hubla" },
+        app_metadata: { account_id: account.id, provisioning_source: "hubla" }
       });
       if (createdUser.error || !createdUser.data.user)
         throw createdUser.error || new Error("Usuário não criado");

@@ -45,8 +45,8 @@ export async function provisionAccount(input: AdminAccountInput) {
       user_metadata: {
         name: input.name,
         source: "internal_admin",
-        account_id: account.id,
       },
+      app_metadata: { account_id: account.id, provisioning_source: "internal_admin" },
     });
     if (authResult.error || !authResult.data.user) {
       if (/already|registered|exists/i.test(authResult.error?.message || "")) {

@@ -114,7 +114,7 @@ describe("isolamento multi-tenant", () => {
     expect(webSync).toContain("whatsapp_sender_id: senderId");
     expect(webSync).not.toContain('endpoint = sender?.session_name');
     expect(serviceSync).toContain("firstSenderByAccount");
-    expect(serviceSync).toContain('eq("account_id", campaign.account_id)');
+    expect(serviceSync).toContain('eq("account_id", batch.accountId)');
   });
 
   it("usa o cliente autenticado com RLS nas APIs de leitura migradas", () => {
@@ -122,7 +122,6 @@ describe("isolamento multi-tenant", () => {
       "web/app/api/dashboard/summary/route.ts",
       "web/app/api/envios/route.ts",
       "web/app/api/envios-grupo/route.ts",
-      "web/app/api/lotes/route.ts",
       "web/app/api/incertos/route.ts",
       "web/app/api/whatsapp/groups/route.ts"
     ]) {
@@ -130,6 +129,13 @@ describe("isolamento multi-tenant", () => {
       expect(source).toContain("requireTenantDatabase");
       expect(source).not.toContain("supabaseAdmin");
     }
+
+    // queue_control is deliberately unreadable by the authenticated role;
+    // this route may use the privileged client only for its single global key.
+    const batches = read("web/app/api/lotes/route.ts");
+    expect(batches).toContain("requireTenantDatabase");
+    expect(batches).toContain('supabaseAdmin().from("queue_control")');
+    expect(batches).toContain('.eq("key", "whatsapp_dispatch")');
   });
 
   it("expõe monitoramento sem incluir identificadores de outras contas", () => {

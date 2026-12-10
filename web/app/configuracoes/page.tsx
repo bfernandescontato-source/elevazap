@@ -1,8 +1,8 @@
 "use client";
 
 import { AppShell, LoadingState } from "@/components/ui";
-import { Camera, CreditCard, KeyRound, Loader2, ShieldCheck, UserRound, Users } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Camera, CreditCard, KeyRound, Loader2, MailPlus, ShieldCheck, UserRound, Users } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
 
 type Tab = "account" | "users" | "security" | "billing";
 type AccountData = {
@@ -44,6 +44,10 @@ export default function ConfiguracoesPage() {
   const [capabilities, setCapabilities] = useState<Capabilities>({ userManagement: false, passwordChange: false, billing: false });
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [userError, setUserError] = useState("");
+  const [userMessage, setUserMessage] = useState("");
+  const [inviteName, setInviteName] = useState("");
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviting, setInviting] = useState(false);
   const [profileName, setProfileName] = useState("");
   const [profilePhoto, setProfilePhoto] = useState<File | null>(null);
   const [profilePreview, setProfilePreview] = useState<string | null>(null);
@@ -77,6 +81,25 @@ export default function ConfiguracoesPage() {
     if (!r.ok) return setUserError(data.error || "Falha ao atualizar usuário.");
     setUsers((current) => current.map((u) => u.id === id ? data.user : u));
     setUserError("");
+  }
+
+  async function inviteUser(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setInviting(true); setUserError(""); setUserMessage("");
+    try {
+      const r = await fetch("/api/users", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: inviteEmail.trim(), ...(inviteName.trim() ? { name: inviteName.trim() } : {}) })
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || "Não foi possível enviar o convite.");
+      setUsers((current) => [data.user, ...current.filter((user) => user.id !== data.user.id)]);
+      setInviteName(""); setInviteEmail("");
+      setUserMessage(data.message || "Convite enviado por e-mail.");
+    } catch (current) {
+      setUserError(current instanceof Error ? current.message : "Não foi possível enviar o convite.");
+    } finally { setInviting(false); }
   }
 
   async function saveProfile() {
@@ -170,15 +193,26 @@ export default function ConfiguracoesPage() {
         {account && tab === "users" ? <section className="space-y-5">
           <div><h2 className="text-lg font-semibold text-ink">Usuários</h2><p className="mt-1 text-sm text-muted">Gerencie os acessos vinculados à sua conta.</p></div>
           {userError ? <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{userError}</div> : null}
-          {!capabilities.userManagement ? <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">Somente administradores podem gerenciar usuários.</div> : <div className="divide-y divide-line overflow-hidden rounded-lg border border-line bg-panel shadow-soft">
-            {users.map((user) => <div key={user.id} className="grid gap-3 p-4 lg:grid-cols-[1fr_140px_150px_auto] lg:items-center">
-              <div><div className="font-medium text-ink">{user.name || user.email}</div><div className="mt-1 text-sm text-muted">{user.email}</div></div>
-              <span className="w-fit rounded-full border border-line bg-wash px-2.5 py-1 text-xs font-medium">{user.status === "active" ? "Ativo" : user.status === "pending" ? "Pendente" : "Desativado"}</span>
-              <select value={user.role} onChange={(e) => updateUser(user.id, { role: e.target.value as ManagedUser["role"] })} className="h-10 rounded-lg border border-line bg-white px-3 text-sm"><option value="operator">Operador</option><option value="admin">Administrador</option></select>
-              <button type="button" onClick={() => updateUser(user.id, { status: user.status === "active" ? "disabled" : "active" })} className={`h-10 rounded-lg px-3 text-sm font-medium ${user.status === "active" ? "border border-red-200 text-red-700" : "bg-black text-white"}`}>{user.status === "active" ? "Desativar" : "Aprovar"}</button>
-            </div>)}
-            {!users.length ? <div className="p-5 text-sm text-muted">Nenhum usuário cadastrado.</div> : null}
-          </div>}
+          {userMessage ? <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700">{userMessage}</div> : null}
+          {!capabilities.userManagement ? <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">Somente administradores podem gerenciar usuários.</div> : <>
+            <form onSubmit={inviteUser} className="rounded-lg border border-line bg-panel p-5 shadow-soft">
+              <div className="flex items-center gap-3"><div className="grid h-10 w-10 place-items-center rounded-lg bg-black text-white"><MailPlus size={18} /></div><div><h3 className="font-semibold text-ink">Adicionar colaborador</h3><p className="text-sm text-muted">A pessoa receberá um link seguro para entrar como operador.</p></div></div>
+              <div className="mt-4 grid gap-3 md:grid-cols-[1fr_1.3fr_auto] md:items-end">
+                <label className="text-sm font-medium text-ink">Nome <span className="font-normal text-muted">(opcional)</span><input value={inviteName} onChange={(event) => setInviteName(event.target.value)} maxLength={100} placeholder="Nome do colaborador" className="focus-ring mt-1 h-11 w-full rounded-lg border border-line bg-white px-3" /></label>
+                <label className="text-sm font-medium text-ink">E-mail<input value={inviteEmail} onChange={(event) => setInviteEmail(event.target.value)} type="email" required placeholder="colaborador@exemplo.com" className="focus-ring mt-1 h-11 w-full rounded-lg border border-line bg-white px-3" /></label>
+                <button disabled={inviting || !inviteEmail.trim()} className="inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-black px-4 text-sm font-medium text-white disabled:opacity-50">{inviting ? <Loader2 size={16} className="animate-spin" /> : <MailPlus size={16} />} Convidar</button>
+              </div>
+            </form>
+            <div className="divide-y divide-line overflow-hidden rounded-lg border border-line bg-panel shadow-soft">
+              {users.map((user) => <div key={user.id} className="grid gap-3 p-4 lg:grid-cols-[1fr_140px_150px_auto] lg:items-center">
+                <div><div className="font-medium text-ink">{user.name || user.email}</div><div className="mt-1 text-sm text-muted">{user.email}</div></div>
+                <span className="w-fit rounded-full border border-line bg-wash px-2.5 py-1 text-xs font-medium">{user.status === "active" ? "Ativo" : user.status === "pending" ? "Convite pendente" : "Desativado"}</span>
+                <select value={user.role} onChange={(e) => updateUser(user.id, { role: e.target.value as ManagedUser["role"] })} className="h-10 rounded-lg border border-line bg-white px-3 text-sm"><option value="operator">Operador</option><option value="admin">Administrador</option></select>
+                <button type="button" onClick={() => updateUser(user.id, { status: user.status === "active" ? "disabled" : "active" })} className={`h-10 rounded-lg px-3 text-sm font-medium ${user.status === "active" ? "border border-red-200 text-red-700" : "bg-black text-white"}`}>{user.status === "active" ? "Desativar" : "Ativar"}</button>
+              </div>)}
+              {!users.length ? <div className="p-5 text-sm text-muted">Nenhum usuário cadastrado.</div> : null}
+            </div>
+          </>}
         </section> : null}
 
         {account && tab === "security" ? <section className="max-w-2xl rounded-lg border border-line bg-panel p-6 shadow-soft">

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { createSession } from "@/lib/auth";
 import { clientIp, persistentRateLimit, requireValidOrigin } from "@/lib/security";
 import { supabaseAuth } from "@/lib/supabase-auth";
-import { getOrCreateUserProfile } from "@/lib/user-access";
+import { activateInvitedUserProfile, getOrCreateUserProfile } from "@/lib/user-access";
 
 const schema = z.object({
   access_token: z.string().min(20).max(5000),
@@ -27,10 +27,11 @@ export async function POST(request: NextRequest) {
   });
   if (error || !data.user) return NextResponse.json({ error: "Este link expirou ou já foi utilizado." }, { status: 401 });
 
-  const profile = await getOrCreateUserProfile(data.user);
+  const existingProfile = await getOrCreateUserProfile(data.user);
+  const profile = existingProfile ? await activateInvitedUserProfile(data.user, existingProfile) : null;
   if (!profile) return NextResponse.json({ error: "A estrutura de perfis ainda não foi ativada no banco." }, { status: 503 });
   if (profile.status === "active") {
-    await createSession({ userId: profile.id, email: profile.email, name: profile.name, role: profile.role, source: "supabase" });
+    await createSession({ userId: profile.id, accountId: profile.account_id, accountStatus: "active", email: profile.email, name: profile.name, role: profile.role, source: "supabase" });
   }
   if (parsed.data.type === "recovery") return NextResponse.json({ redirectTo: "/redefinir-senha" });
   if (profile.status !== "active") {

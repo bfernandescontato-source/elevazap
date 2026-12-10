@@ -8,6 +8,7 @@ import { env } from "../env.js";
 import { dbResult } from "./db.js";
 import { withTimeout } from "./timeout.js";
 import { MediaCache } from "./media-cache.js";
+import { buildPollMessage } from "./poll.js";
 
 // One cache per service process. The documented production topology has one
 // dispatcher replica; the in-flight guard also protects concurrent queue jobs.
@@ -35,7 +36,7 @@ export async function convertVoiceToOpus(input: Buffer) {
     await writeFile(inFile, input);
     let ff: ReturnType<typeof spawn> | undefined;
     await withTimeout("ffmpeg.convert", env.FFMPEG_TIMEOUT_MS, new Promise<void>((resolve, reject) => {
-      ff = spawn("ffmpeg", ["-y", "-i", inFile, "-c:a", "libopus", "-b:a", "32k", outFile]);
+      ff = spawn("ffmpeg", ["-y", "-i", inFile, "-c:a", "libopus", "-ac", "1", "-avoid_negative_ts", "make_zero", "-b:a", "32k", outFile]);
       ff.on("exit", (code) => code === 0 ? resolve() : reject(new Error("Falha ao converter áudio de voz.")));
       ff.on("error", reject);
     }), () => ff?.kill("SIGKILL"));
@@ -46,12 +47,13 @@ export async function convertVoiceToOpus(input: Buffer) {
 }
 
 export function buildBaileysMessage(item: any, media?: Buffer, mentions: string[] = []) {
+  if (item.tipo === "enquete") return buildPollMessage(item.poll);
   const caption = item.legenda || item.texto || undefined;
   if (item.tipo === "texto") return { text: item.texto || "", mentions };
   if (!media) throw new Error("Mídia ausente.");
   if (item.tipo === "imagem") return { image: media, caption, mentions };
   if (item.tipo === "video") return { video: media, caption, mentions };
-  if (item.tipo === "audio") return { audio: media, mimetype: item.mime_type || "audio/mpeg" };
+  if (item.tipo === "audio") return { audio: media, mimetype: "audio/ogg; codecs=opus" };
   if (item.tipo === "audio_voz") return { audio: media, mimetype: "audio/ogg; codecs=opus", ptt: true };
   return { document: media, mimetype: item.mime_type || "application/octet-stream", fileName: item.file_name || "documento" };
 }
