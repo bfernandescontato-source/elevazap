@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Boom } from "@hapi/boom";
-import { isClosedSocketRejection, isSocketWriteErrorRejection, isTimedOutQueryRejection, isWebSocketCloseCodeRejection } from "../utils/baileys-rejections.js";
+import { isBadRequestQueryRejection, isClosedSocketRejection, isSocketWriteErrorRejection, isTimedOutQueryRejection, isWebSocketCloseCodeRejection } from "../utils/baileys-rejections.js";
 
 describe("rejeições de socket fechado do Baileys", () => {
   it("reconhece só o Connection Closed (428)", () => {
@@ -37,5 +37,13 @@ describe("rejeições de socket fechado do Baileys", () => {
     expect(isWebSocketCloseCodeRejection("1006")).toBe(false);
     expect(isWebSocketCloseCodeRejection(new Error("1006"))).toBe(false);
     expect(isWebSocketCloseCodeRejection(undefined)).toBe(false);
+  });
+
+  it("reconhece o bad-request (400) da consulta de sessões no pedido de reenvio", () => {
+    expect(isBadRequestQueryRejection(new Boom("bad-request", { data: 400 }))).toBe(true);
+    expect(isBadRequestQueryRejection(new Boom("bad-request", { data: 401 }))).toBe(false);
+    expect(isBadRequestQueryRejection(new Boom("Timed Out", { data: 400 }))).toBe(false);
+    expect(isBadRequestQueryRejection(new Error("bad-request"))).toBe(false);
+    expect(isBadRequestQueryRejection(undefined)).toBe(false);
   });
 });

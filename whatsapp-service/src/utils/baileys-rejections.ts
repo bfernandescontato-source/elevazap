@@ -73,6 +73,17 @@ export function isRecoveringAuthKeysRejection(reason: unknown): boolean {
   return isAuthKeysUnavailableError(reason) && reason.recoveryRequested === true;
 }
 
+/**
+ * 2026-12-10 (mais de 700 quedas desde 00h UTC): o pedido de reenvio
+ * (sendRetryRequest -> assertSessions) roda sem await e o WhatsApp responde
+ * "bad-request" (400) à consulta de sessões. Só aquela mensagem falha; o
+ * rethrow derrubava o serviço e todos os números. Registrado sem derrubar.
+ */
+export function isBadRequestQueryRejection(reason: unknown): boolean {
+  const boom = reason as { isBoom?: boolean; message?: string; data?: unknown } | null;
+  return Boolean(boom?.isBoom && boom.message === "bad-request" && boom.data === 400);
+}
+
 export function installBaileysRejectionGuard() {
   process.on("uncaughtExceptionMonitor", (error, origin) => {
     try {
@@ -101,6 +112,10 @@ export function installBaileysRejectionGuard() {
     if (isRecoveringAuthKeysRejection(reason)) {
       const error = reason as { sessionName?: string; attempts?: number };
       console.warn({ event: "whatsapp.auth_keys_rejection_session_recovering", component: "runtime", session_name: error.sessionName, attempts: error.attempts });
+      return;
+    }
+    if (isBadRequestQueryRejection(reason)) {
+      console.warn({ event: "whatsapp.bad_request_query_rejection_ignored", component: "runtime" });
       return;
     }
     // Falha do Noise (07/10: 4 quedas): fecha só o socket afetado.
